@@ -1,0 +1,6 @@
+{
+  "name": "PatchBox",
+  "description": "Personal GitHub release shelf and app tracker for @caithrocky with release notes, version tracking, asset inspection, and one-tap external download links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

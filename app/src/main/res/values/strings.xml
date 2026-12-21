@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PatchBox</string>
+    <string name="notification_channel_updates_name">Release Updates</string>
+    <string name="notification_channel_updates_desc">Notifications when tracked GitHub repositories publish a new release.</string>
+</resources>
