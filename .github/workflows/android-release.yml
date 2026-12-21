@@ -1,6 +1,6 @@
 name: Android Release
 
-"on":
+on:
   push:
     branches: [main]
   workflow_dispatch:
@@ -56,9 +56,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: PATCHBOX_RELEASE
-          VERSION_CODE: ${{ github.run_number + 1 }}
-          VERSION_NAME: 1.0.${{ github.run_number + 1 }}
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon -PVERSION_CODE=${{ github.run_number }} -PVERSION_NAME=1.0.${{ github.run_number }}
 
       - name: Verify APK output and signature
         run: |
@@ -69,8 +67,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number + 1 }}
-          name: PatchBox v1.0.${{ github.run_number + 1 }}
+          tag_name: v1.0.${{ github.run_number }}
+          name: PatchBox v1.0.${{ github.run_number }}
           generate_release_notes: true
           make_latest: true
           files: app/build/outputs/apk/release/app-release.apk
