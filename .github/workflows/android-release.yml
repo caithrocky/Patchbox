@@ -63,8 +63,13 @@ jobs:
       - name: Verify APK output and signature
         run: |
           set -euo pipefail
-          test -s app/build/outputs/apk/release/app-release.apk
-          apksigner verify --verbose app/build/outputs/apk/release/app-release.apk
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print -quit)"
+          test -n "$APKSIGNER" || { echo "Android build-tools apksigner was not found"; exit 1; }
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          sha256sum "$APK"
+          ls -lh "$APK"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
