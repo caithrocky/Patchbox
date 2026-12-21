@@ -397,7 +397,11 @@ fun SettingsScreen(
                         Text(
                             text = buildString {
                                 append(if (prefs.githubToken.isBlank()) "Optional · 60 req/hr unauthenticated" else "Saved locally · 5,000 req/hr")
-                                uiState.rateLimit.remaining?.let { append(" · $it left") }
+                                if (uiState.rateLimit.usingWebFallback) {
+                                    append(" · Web fallback active")
+                                } else {
+                                    uiState.rateLimit.remaining?.let { append(" · $it left") }
+                                }
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

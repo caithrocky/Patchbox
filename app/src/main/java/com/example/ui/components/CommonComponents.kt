@@ -302,15 +302,21 @@ fun EmptyShelfState(
             .padding(horizontal = 28.dp, vertical = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.img_empty_shelf),
-            contentDescription = "Empty app shelf illustration",
-            modifier = Modifier
-                .fillMaxWidth(0.76f)
-                .height(170.dp)
-                .clip(RoundedCornerShape(24.dp)),
-            contentScale = ContentScale.Crop
-        )
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = androidx.compose.ui.graphics.Color(0xFFF6F4EF),
+            border = BorderStroke(1.dp, LocalPatchBoxColors.current.cardBorder),
+            tonalElevation = 1.dp
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.img_empty_shelf),
+                contentDescription = "Empty app shelf illustration",
+                modifier = Modifier
+                    .fillMaxWidth(0.76f)
+                    .height(164.dp),
+                contentScale = ContentScale.Crop
+            )
+        }
         Spacer(modifier = Modifier.height(18.dp))
         Text(
             text = title,

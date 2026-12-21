@@ -44,7 +44,8 @@ sealed interface SyncResult {
     data class Success(
         val repoCount: Int,
         val releasesFound: Int,
-        val newUpdatesDetected: List<DetectedUpdate>
+        val newUpdatesDetected: List<DetectedUpdate>,
+        val usedWebFallback: Boolean = false
     ) : SyncResult
 
     data class Error(
@@ -98,52 +99,65 @@ class PatchBoxRepository(
         val newUpdatesDetected = mutableListOf<DetectedUpdate>()
         var totalReleases = 0
 
+        var usedWebFallback = false
+
         try {
-            // 1. Fetch owner profile
-            val userResponse = network.api.getUser(username)
-            if (userResponse.code() == 403 || userResponse.code() == 429) {
-                return@withContext SyncResult.Error(
-                    message = rateLimitMessage(),
-                    isRateLimited = true
-                )
-            }
-            if (userResponse.isSuccessful) {
-                userResponse.body()?.let { dto ->
-                    dao.upsertOwnerProfile(
-                        OwnerProfileEntity(
-                            login = dto.login,
-                            displayName = dto.name?.takeIf { it.isNotBlank() } ?: dto.login,
-                            avatarUrl = dto.avatarUrl.orEmpty(),
-                            htmlUrl = dto.htmlUrl ?: "https://github.com/${dto.login}",
-                            bio = dto.bio.orEmpty(),
-                            publicRepos = dto.publicRepos,
-                            followers = dto.followers,
-                            following = dto.following,
-                            company = dto.company.orEmpty(),
-                            location = dto.location.orEmpty(),
-                            blog = dto.blog.orEmpty(),
-                            syncedAtMillis = System.currentTimeMillis()
-                        )
-                    )
+            // 1. Fetch owner profile (REST first, automatic zero-limit Web fallback on 403/429)
+            val userDto = run {
+                val userResponse = runCatching { network.api.getUser(username) }.getOrNull()
+                if (userResponse?.isSuccessful == true) {
+                    userResponse.body()
+                } else {
+                    if (userResponse?.code() == 403 || userResponse?.code() == 429) {
+                        usedWebFallback = true
+                    }
+                    network.webFallback.fetchUser(username)
                 }
             }
-
-            // 2. Fetch owner repos
-            val reposResponse = network.api.getUserRepos(username = username, sort = "pushed", direction = "desc")
-            if (!reposResponse.isSuccessful) {
-                if (reposResponse.code() == 403 || reposResponse.code() == 429) {
-                    return@withContext SyncResult.Error(
-                        message = rateLimitMessage(),
-                        isRateLimited = true
+            if (userDto != null) {
+                dao.upsertOwnerProfile(
+                    OwnerProfileEntity(
+                        login = userDto.login,
+                        displayName = userDto.name?.takeIf { it.isNotBlank() } ?: userDto.login,
+                        avatarUrl = userDto.avatarUrl.orEmpty().ifBlank { "https://github.com/${userDto.login}.png?size=200" },
+                        htmlUrl = userDto.htmlUrl ?: "https://github.com/${userDto.login}",
+                        bio = userDto.bio.orEmpty(),
+                        publicRepos = userDto.publicRepos,
+                        followers = userDto.followers,
+                        following = userDto.following,
+                        company = userDto.company.orEmpty(),
+                        location = userDto.location.orEmpty(),
+                        blog = userDto.blog.orEmpty(),
+                        syncedAtMillis = System.currentTimeMillis()
                     )
-                }
-                return@withContext SyncResult.Error(
-                    message = "GitHub returned ${reposResponse.code()}: ${reposResponse.message().ifBlank { "Unable to fetch repos for @$username" }}"
                 )
             }
 
-            val remoteRepos = reposResponse.body().orEmpty()
-                .filter { currentPrefs.includeForks || !it.fork }
+            // 2. Fetch owner repos (REST first, automatic Web fallback on 403/429 or error)
+            val remoteRepos = run {
+                if (usedWebFallback) {
+                    network.webFallback.fetchUserRepos(username, currentPrefs.includeForks)
+                } else {
+                    val reposResponse = runCatching {
+                        network.api.getUserRepos(username = username, sort = "pushed", direction = "desc")
+                    }.getOrNull()
+                    if (reposResponse?.isSuccessful == true) {
+                        reposResponse.body().orEmpty().filter { currentPrefs.includeForks || !it.fork }
+                    } else {
+                        usedWebFallback = true
+                        network.webFallback.fetchUserRepos(username, currentPrefs.includeForks)
+                    }
+                }
+            }
+
+            network.markWebFallback(usedWebFallback)
+
+            if (remoteRepos.isEmpty() && existingApps.isEmpty()) {
+                return@withContext SyncResult.Error(
+                    message = "Couldn't load repositories for @$username right now. Check your connection or try again.",
+                    isRateLimited = false
+                )
+            }
 
             // 3. Also refresh custom added repositories
             val customReposToRefresh = existingApps.values.filter { it.isCustomSource }
@@ -152,45 +166,52 @@ class PatchBoxRepository(
 
             for (custom in customReposToRefresh) {
                 if (remoteRepos.any { it.fullName.equals(custom.fullName, ignoreCase = true) }) continue
-                val customResp = runCatching { network.api.getRepo(custom.owner, custom.name) }.getOrNull()
-                if (customResp?.isSuccessful == true) {
-                    customResp.body()?.let { allTargets.add(it to true) }
+                val customDto = if (!usedWebFallback) {
+                    val customResp = runCatching { network.api.getRepo(custom.owner, custom.name) }.getOrNull()
+                    if (customResp?.isSuccessful == true) customResp.body()
+                    else {
+                        if (customResp?.code() == 403 || customResp?.code() == 429) usedWebFallback = true
+                        network.webFallback.fetchSingleRepo(custom.owner, custom.name)
+                    }
+                } else {
+                    network.webFallback.fetchSingleRepo(custom.owner, custom.name)
                 }
+                customDto?.let { allTargets.add(it to true) }
             }
 
             val now = System.currentTimeMillis()
             val updatedEntities = mutableListOf<TrackedAppEntity>()
-
-            // Limit detailed release API fetches to stay friendly to GitHub unauthenticated rate limits (60/hr).
             val hasToken = currentPrefs.githubToken.isNotBlank()
-            val maxReleaseFetches = if (hasToken) 60 else 25
+            val maxRestReleaseFetches = if (hasToken) 50 else 12
+
+            var restReleaseFetchesDone = 0
 
             allTargets.forEachIndexed { index, (repo, isCustom) ->
                 val existing = existingApps[repo.fullName]
-                val shouldFetchReleases = index < maxReleaseFetches || isCustom || existing?.installedVersionTag != null
+                val remotePushedMs = VersionUtils.parseIsoToMillis(repo.pushedAt)
+                val pushedChanged = existing == null || (remotePushedMs > 0L && remotePushedMs > existing.pushedAtMillis)
+                val shouldFetchReleases = pushedChanged || isCustom || existing?.installedVersionTag != null || index < 10
 
                 var releases: List<GitHubReleaseDto> = emptyList()
-                var fallbackTag: String? = existing?.fallbackTagName
+                val fallbackTag: String? = existing?.fallbackTagName
 
                 if (shouldFetchReleases) {
-                    val relResp = runCatching {
-                        network.api.getRepoReleases(repo.owner.login, repo.name, perPage = 12)
-                    }.getOrNull()
-
-                    if (relResp?.isSuccessful == true) {
-                        releases = relResp.body().orEmpty().filter { !it.draft }
-                    } else if (relResp?.code() == 403 || relResp?.code() == 429) {
-                        // Gracefully stop further release calls if we hit rate limit mid-sync
-                        releases = emptyList()
-                    }
-
-                    if (releases.isEmpty() && existing?.latestTagName == null && (hasToken || index < 8)) {
-                        val tagsResp = runCatching {
-                            network.api.getRepoTags(repo.owner.login, repo.name, perPage = 1)
+                    if (!usedWebFallback && restReleaseFetchesDone < maxRestReleaseFetches) {
+                        restReleaseFetchesDone++
+                        val relResp = runCatching {
+                            network.api.getRepoReleases(repo.owner.login, repo.name, perPage = 10)
                         }.getOrNull()
-                        if (tagsResp?.isSuccessful == true) {
-                            fallbackTag = tagsResp.body()?.firstOrNull()?.name
+
+                        if (relResp?.isSuccessful == true) {
+                            releases = relResp.body().orEmpty().filter { !it.draft }
+                        } else if (relResp?.code() == 403 || relResp?.code() == 429) {
+                            usedWebFallback = true
+                            network.markWebFallback(true)
+                            releases = network.webFallback.fetchReleasesFromAtom(repo.owner.login, repo.name)
                         }
+                    } else if (usedWebFallback || index < 20 || isCustom || existing?.installedVersionTag != null) {
+                        // Zero-rate-limit Atom feed + expanded_assets HTML fallback
+                        releases = network.webFallback.fetchReleasesFromAtom(repo.owner.login, repo.name)
                     }
                 }
 
@@ -341,7 +362,11 @@ class PatchBoxRepository(
                         repoFullName = null,
                         actionType = "SYNC",
                         title = "Synced ${updatedEntities.size} repositories",
-                        subtitle = "From @$username · $totalReleases releases cached"
+                        subtitle = if (usedWebFallback) {
+                            "Via GitHub Web (API limit bypassed) · $totalReleases releases cached"
+                        } else {
+                            "From @$username · $totalReleases releases cached"
+                        }
                     )
                 )
             }
@@ -349,7 +374,8 @@ class PatchBoxRepository(
             SyncResult.Success(
                 repoCount = updatedEntities.size,
                 releasesFound = totalReleases,
-                newUpdatesDetected = newUpdatesDetected
+                newUpdatesDetected = newUpdatesDetected,
+                usedWebFallback = usedWebFallback
             )
         } catch (e: Exception) {
             SyncResult.Error(
@@ -361,24 +387,30 @@ class PatchBoxRepository(
 
     suspend fun addCustomRepo(owner: String, repo: String): Result<TrackedAppEntity> = withContext(Dispatchers.IO) {
         try {
-            val repoResp = network.api.getRepo(owner, repo)
-            if (!repoResp.isSuccessful) {
-                val msg = if (repoResp.code() == 404) {
-                    "Repository $owner/$repo not found on GitHub"
-                } else if (repoResp.code() == 403 || repoResp.code() == 429) {
-                    rateLimitMessage()
-                } else {
-                    "GitHub error ${repoResp.code()}"
+            var usedFallback = false
+            val dto = run {
+                val repoResp = runCatching { network.api.getRepo(owner, repo) }.getOrNull()
+                when {
+                    repoResp?.isSuccessful == true -> repoResp.body()
+                    repoResp?.code() == 404 -> {
+                        return@withContext Result.failure(IllegalStateException("Repository $owner/$repo not found on GitHub"))
+                    }
+                    else -> {
+                        usedFallback = true
+                        network.webFallback.fetchSingleRepo(owner, repo)
+                    }
                 }
-                return@withContext Result.failure(IllegalStateException(msg))
-            }
-            val dto = repoResp.body() ?: return@withContext Result.failure(IllegalStateException("Empty response"))
+            } ?: return@withContext Result.failure(IllegalStateException("Couldn't load $owner/$repo from GitHub"))
+
             val currentPrefs = prefs.prefs.first()
-            val relResp = runCatching { network.api.getRepoReleases(dto.owner.login, dto.name, 12) }.getOrNull()
-            val releases = if (relResp?.isSuccessful == true) {
-                relResp.body().orEmpty().filter { !it.draft }
+            val releases = if (!usedFallback) {
+                val relResp = runCatching { network.api.getRepoReleases(dto.owner.login, dto.name, 12) }.getOrNull()
+                when {
+                    relResp?.isSuccessful == true -> relResp.body().orEmpty().filter { !it.draft }
+                    else -> network.webFallback.fetchReleasesFromAtom(dto.owner.login, dto.name)
+                }
             } else {
-                emptyList()
+                network.webFallback.fetchReleasesFromAtom(dto.owner.login, dto.name)
             }
 
             val releaseEntities = releases.map { rel ->

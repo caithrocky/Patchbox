@@ -35,7 +35,7 @@ class PatchBoxApplication : Application() {
 
         userPreferences = UserPreferences(this)
         val database = PatchBoxDatabase.getInstance(this)
-        val network = GitHubNetwork(tokenProvider = { cachedToken.get() })
+        val network = GitHubNetwork(context = this, tokenProvider = { cachedToken.get() })
         repository = PatchBoxRepository(
             dao = database.dao(),
             prefs = userPreferences,

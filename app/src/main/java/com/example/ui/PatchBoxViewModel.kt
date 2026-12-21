@@ -221,13 +221,17 @@ class PatchBoxViewModel(application: Application) : AndroidViewModel(application
                 is SyncResult.Success -> {
                     _controls.value = _controls.value.copy(isSyncing = false, errorBanner = null)
                     if (!silentIfCached) {
-                        val msg = if (result.newUpdatesDetected.isNotEmpty()) {
-                            if (prefsAllowsNotifications()) {
-                                ReleaseCheckWorker.postUpdateNotifications(app, result.newUpdatesDetected)
+                        val msg = when {
+                            result.newUpdatesDetected.isNotEmpty() -> {
+                                if (prefsAllowsNotifications()) {
+                                    ReleaseCheckWorker.postUpdateNotifications(app, result.newUpdatesDetected)
+                                }
+                                "Synced ${result.repoCount} repos · ${result.newUpdatesDetected.size} new update(s)"
                             }
-                            "Synced ${result.repoCount} repos · ${result.newUpdatesDetected.size} new update(s)"
-                        } else {
-                            "Synced ${result.repoCount} repos · ${result.releasesFound} releases"
+                            result.usedWebFallback ->
+                                "Synced ${result.repoCount} repos via GitHub Web (API limit bypassed)"
+                            else ->
+                                "Synced ${result.repoCount} repos · ${result.releasesFound} releases"
                         }
                         _messages.tryEmit(msg)
                     }

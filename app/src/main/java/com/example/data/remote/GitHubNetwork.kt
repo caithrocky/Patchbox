@@ -1,23 +1,28 @@
 package com.example.data.remote
 
+import android.content.Context
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class RateLimitInfo(
     val remaining: Int? = null,
     val limit: Int? = null,
-    val resetEpochSeconds: Long? = null
+    val resetEpochSeconds: Long? = null,
+    val usingWebFallback: Boolean = false
 )
 
 class GitHubNetwork(
+    context: Context,
     private val tokenProvider: () -> String
 ) {
     private val _rateLimit = MutableStateFlow(RateLimitInfo())
@@ -26,6 +31,12 @@ class GitHubNetwork(
     val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
         .build()
+
+    val webFallback = GitHubWebFallback()
+
+    fun markWebFallback(active: Boolean) {
+        _rateLimit.value = _rateLimit.value.copy(usingWebFallback = active)
+    }
 
     private val headerAndRateLimitInterceptor = Interceptor { chain ->
         val token = tokenProvider().trim()
@@ -46,13 +57,21 @@ class GitHubNetwork(
             _rateLimit.value = RateLimitInfo(
                 remaining = remaining ?: _rateLimit.value.remaining,
                 limit = limit ?: _rateLimit.value.limit,
-                resetEpochSeconds = reset ?: _rateLimit.value.resetEpochSeconds
+                resetEpochSeconds = reset ?: _rateLimit.value.resetEpochSeconds,
+                usingWebFallback = _rateLimit.value.usingWebFallback
             )
         }
         response
     }
 
+    // 10 MB HTTP cache allows conditional ETag/If-None-Match 304 responses that cost 0 GitHub API quota
+    private val httpCache = Cache(
+        directory = File(context.cacheDir, "github_http_cache"),
+        maxSize = 10L * 1024L * 1024L
+    )
+
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cache(httpCache)
         .addInterceptor(headerAndRateLimitInterceptor)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)

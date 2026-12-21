@@ -335,23 +335,30 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                val syncLabel = if (uiState.isSyncing) {
-                                    "Checking GitHub releases…"
-                                } else if (uiState.prefs.lastSyncMillis > 0L) {
-                                    "Synced ${VersionUtils.formatRelativeTime(uiState.prefs.lastSyncMillis)}"
-                                } else {
-                                    "Connecting to GitHub…"
+                                val syncLabel = when {
+                                    uiState.isSyncing -> "Checking GitHub releases…"
+                                    uiState.prefs.lastSyncMillis > 0L && uiState.rateLimit.usingWebFallback ->
+                                        "Synced via Web · ${VersionUtils.formatRelativeTime(uiState.prefs.lastSyncMillis)}"
+                                    uiState.prefs.lastSyncMillis > 0L ->
+                                        "Synced ${VersionUtils.formatRelativeTime(uiState.prefs.lastSyncMillis)}"
+                                    uiState.errorBanner != null -> "Offline · waiting to sync"
+                                    else -> "Ready to sync"
                                 }
                                 Text(
                                     text = syncLabel,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFCDE9DC)
                                 )
-                                if (uiState.rateLimit.remaining != null) {
+                                val rightBadge = when {
+                                    uiState.rateLimit.usingWebFallback -> "Web mode · no limit"
+                                    uiState.rateLimit.remaining != null -> "${uiState.rateLimit.remaining} API calls left"
+                                    else -> null
+                                }
+                                if (rightBadge != null) {
                                     Text(
-                                        text = "${uiState.rateLimit.remaining} API calls left",
+                                        text = rightBadge,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0x99F6F4EF)
+                                        color = Color(0xB3F6F4EF)
                                     )
                                 }
                             }
